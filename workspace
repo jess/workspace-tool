@@ -1624,6 +1624,36 @@ cmd_stop() {
 # Claude session consolidation
 # ============================================================================
 
+# Close every pane in a tmux session except the one this script runs in, and
+# wait for their processes to exit. A Claude session writes its closing stats to
+# its transcript as it dies; if that happens after consolidate_claude_sessions
+# has moved the transcript, it recreates the worktree's project dir with a stub
+# file under the same session id. The session itself is still killed last by
+# cmd_delete, since it may hold our own pane.
+close_other_panes() {
+    local tmux_session="$1"
+    tmux has-session -t "$tmux_session" 2>/dev/null || return 0
+
+    local ttys=() pane tty
+    while read -r pane tty; do
+        [[ "$pane" == "${TMUX_PANE:-}" ]] && continue
+        ttys+=("${tty#/dev/}")
+        tmux kill-pane -t "$pane" 2>/dev/null || true
+    done < <(tmux list-panes -s -t "$tmux_session" -F '#{pane_id} #{pane_tty}')
+
+    # Up to ~10s for everything on those terminals to finish exiting.
+    local tries=0 t busy
+    while (( tries < 50 )); do
+        busy=false
+        for t in "${ttys[@]}"; do
+            if ps -t "$t" -o pid= 2>/dev/null | grep -q .; then busy=true; break; fi
+        done
+        [[ "$busy" == false ]] && break
+        sleep 0.2
+        tries=$((tries + 1))
+    done
+}
+
 # Move Claude Code conversation files from a worktree's project dir into the
 # main repo's project dir so they appear in `claude resume` from the main repo.
 consolidate_claude_sessions() {
@@ -1811,7 +1841,10 @@ cmd_delete() {
         git worktree prune
     fi
 
-    # Move Claude Code sessions from the worktree to the main project
+    # Move Claude Code sessions from the worktree to the main project — after
+    # the Claude processes in the workspace's panes have exited, so none of them
+    # writes to its old transcript path once it's been moved
+    close_other_panes "$tmux_session"
     consolidate_claude_sessions "$workspace_dir" "$PROJECT_PATH"
 
     # Drop the worktree's folder-trust entry so ~/.claude.json doesn't
