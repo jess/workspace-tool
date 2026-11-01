@@ -7,6 +7,7 @@ _workspace() {
         'pull:Pull a remote branch into a new workspace'
         'resume:Resume workspace(s) (--all for everything)'
         'stop:Stop workspace(s) without deleting'
+        'procs:Start/stop/restart the Procfile processes (tmux stays up)'
         'delete:Delete a workspace'
         'info:Show info about the current workspace'
         'list:List all workspaces'
@@ -44,6 +45,17 @@ _workspace() {
                     local options=("${(@)flags}" "${(@)projects}")
                     _describe 'project or flag' options
                     return
+                    ;;
+                procs)
+                    # workspace procs <project> [feature] <action>
+                    local actions=('start:Start the processes' 'stop:Stop the processes' 'restart:Stop then start (re-reads .env)')
+                    if [[ $CURRENT -eq 4 ]]; then
+                        _describe 'action' actions
+                        command="stop"   # also offer features below
+                    elif [[ $CURRENT -eq 5 ]]; then
+                        _describe 'action' actions
+                        return
+                    fi
                     ;;
                 ports|redis)
                     local flags=('--running:Show only active workspaces')

@@ -1523,6 +1523,21 @@ EOF
 # Subcommand: stop
 # ============================================================================
 
+# Quit overmind in a workspace dir and wait for it to release its socket.
+# Returns 1 if it wasn't running.
+quit_overmind() {
+    local workspace_dir="$1"
+    [[ -S "$workspace_dir/.overmind.sock" ]] || return 1
+    echo -e "${YELLOW}Stopping overmind in $workspace_dir...${NC}"
+    (cd "$workspace_dir" && overmind quit 2>/dev/null) || true
+    local tries=0
+    while [[ -S "$workspace_dir/.overmind.sock" ]] && (( tries < 20 )); do
+        sleep 0.3
+        ((tries++)) || true
+    done
+    rm -f "$workspace_dir/.overmind.sock"
+}
+
 stop_one_workspace() {
     local project="$1"
     local workspace_dir="$2"
@@ -1531,16 +1546,7 @@ stop_one_workspace() {
     local tmux_session="${project}-${session_name}"
     local stopped=false
 
-    if [[ -S "$workspace_dir/.overmind.sock" ]]; then
-        echo -e "${YELLOW}Stopping overmind in $workspace_dir...${NC}"
-        (cd "$workspace_dir" && overmind quit 2>/dev/null) || true
-        # Wait for overmind to release the socket
-        local tries=0
-        while [[ -S "$workspace_dir/.overmind.sock" ]] && (( tries < 10 )); do
-            sleep 0.3
-            ((tries++))
-        done
-        rm -f "$workspace_dir/.overmind.sock"
+    if quit_overmind "$workspace_dir"; then
         stopped=true
     fi
 
@@ -1618,6 +1624,138 @@ cmd_stop() {
 
     echo ""
     echo -e "${GREEN}Done.${NC}"
+}
+
+# ============================================================================
+# Subcommand: procs — stop/start/restart the Procfile.workspace processes
+# (web, vite, sidekiq, ...) without touching the tmux session. Named for the
+# Procfile rather than overmind so it survives swapping the process manager.
+# ============================================================================
+
+procs_one_workspace() {
+    local action="$1" project="$2" workspace_dir="$3" session_name="$4"
+    local tmux_session="${project}-${session_name}"
+
+    echo -e "${CYAN}━━━ $project / $session_name ━━━${NC}"
+
+    if [[ "$action" == "stop" || "$action" == "restart" ]]; then
+        # Full quit, not `overmind restart`: overmind loads .env once at start
+        # and dotenv won't override vars already in ENV, so a process-level
+        # restart would keep the old values (e.g. a rotated DB_NAME).
+        quit_overmind "$workspace_dir" || echo -e "  ${BLUE}processes not running${NC}"
+    fi
+
+    if [[ "$action" == "start" || "$action" == "restart" ]]; then
+        if [[ -S "$workspace_dir/.overmind.sock" ]]; then
+            echo -e "  ${BLUE}already running${NC}"
+            return
+        fi
+        if ! tmux has-session -t "$tmux_session" 2>/dev/null; then
+            echo -e "  ${YELLOW}no tmux session — run: workspace resume $project $session_name${NC}"
+            return
+        fi
+        # Fresh shell in the server window: a long-lived pane can carry a
+        # stale PATH (e.g. a node version since uninstalled), which a new
+        # login shell recomputes from .nvmrc.
+        if tmux list-windows -t "$tmux_session" -F '#W' | grep -qx server; then
+            tmux respawn-pane -k -t "$tmux_session:server" -c "$workspace_dir"
+        else
+            tmux new-window -d -t "$tmux_session" -c "$workspace_dir" -n "server"
+        fi
+        tmux send-keys -t "$tmux_session:server" "overmind start -f Procfile.workspace" C-m
+        echo -e "  ${GREEN}started${NC} (tmux window $tmux_session:server)"
+    fi
+}
+
+cmd_procs() {
+    # The action can go anywhere: `procs tract restart`, `procs tract a b
+    # restart` and `procs restart tract a` all work. Everything after the
+    # project is a feature.
+    local action="" project="" arg
+    local features=()
+    for arg in "$@"; do
+        if [[ -z "$action" && "$arg" =~ ^(start|stop|restart)$ ]]; then
+            action="$arg"
+        elif [[ -z "$project" ]]; then
+            project="$arg"
+        else
+            features+=("$arg")
+        fi
+    done
+
+    if [[ -z "$action" || -z "$project" ]]; then
+        echo "Usage: workspace procs <project> [feature...] <start|stop|restart>"
+        echo ""
+        echo "Controls the Procfile.workspace processes only; the tmux session stays up."
+        echo "With no feature, acts on the project's workspaces that are up:"
+        echo "  stop/restart  workspaces whose processes are running"
+        echo "  start         workspaces with a tmux session but no processes"
+        echo ""
+        echo "Examples:"
+        echo "  workspace procs epub my-feature restart"
+        echo "  workspace procs epub main batch-0 myid restart"
+        echo "  workspace procs epub restart"
+        echo "  workspace procs epub stop"
+        exit 1
+    fi
+
+    validate_project "$project"
+    get_project_paths "$project"
+
+    if [[ ${#features[@]} -gt 0 ]]; then
+        # Resolve every name before touching anything, so a typo doesn't
+        # leave half the list restarted.
+        local feature workspace_dir
+        local targets=()
+        for feature in "${features[@]}"; do
+            if is_main_workspace "$feature"; then
+                targets+=("$PROJECT_PATH|main")
+            else
+                workspace_dir=$(resolve_worktree_path "$project" "$feature")
+                if [[ -z "$workspace_dir" ]]; then
+                    echo -e "${RED}Error: No worktree found for '$feature'${NC}"
+                    exit 1
+                fi
+                targets+=("$workspace_dir|$(basename "$workspace_dir")")
+            fi
+        done
+        local target
+        for target in "${targets[@]}"; do
+            procs_one_workspace "$action" "$project" "${target%|*}" "${target##*|}"
+        done
+        return
+    fi
+
+    # Only workspaces that are up: running processes for stop/restart, a tmux
+    # session without processes for start. Stopped workspaces are left alone —
+    # `resume` is the way to bring those up.
+    local dirs=() path
+    [[ -f "$PROJECT_PATH/Procfile.workspace" ]] && dirs+=("$PROJECT_PATH")
+    while IFS= read -r path; do
+        [[ -n "$path" ]] && dirs+=("$path")
+    done < <(git -C "$PROJECT_PATH" worktree list 2>/dev/null | awk '{print $1}' | grep -vx "$PROJECT_PATH" || true)
+
+    local dir name acted=0
+    for dir in "${dirs[@]}"; do
+        name=$(basename "$dir")
+        [[ "$dir" == "$PROJECT_PATH" ]] && name="main"
+        if [[ "$action" == "start" ]]; then
+            tmux has-session -t "${project}-${name}" 2>/dev/null || continue
+            [[ -S "$dir/.overmind.sock" ]] && continue
+        else
+            [[ -S "$dir/.overmind.sock" ]] || continue
+        fi
+        procs_one_workspace "$action" "$project" "$dir" "$name"
+        acted=$((acted + 1))
+    done
+    if [[ $acted -eq 0 ]]; then
+        if [[ "$action" == "start" ]]; then
+            echo "No $project workspaces with a tmux session and stopped processes."
+        else
+            echo "No $project workspaces with running processes."
+        fi
+    fi
+    return 0
 }
 
 # ============================================================================
@@ -2657,6 +2795,8 @@ usage() {
     echo "  resume <project> [feature]   Resume workspace(s) (all for project if no feature given)"
     echo "  resume --all                 Resume all workspaces (useful after reboot)"
     echo "  stop <project> [feature]     Stop workspace(s) without deleting (all for project if no feature given)"
+    echo "  procs <project> [feature...] <start|stop|restart>  Control the Procfile processes only, tmux stays up"
+    echo "                               (no feature = the project's workspaces that are up)"
     echo "  delete <project> <feature>   Delete a workspace"
     echo "  info                         Show info about the current workspace"
     echo "  list [project] [--pr] [--running] [--recent]  List workspaces (--pr for PR status, --running for active only, --recent to sort by last active)"
@@ -2673,6 +2813,9 @@ usage() {
     echo "  workspace resume tract"
     echo "  workspace stop tract my-feature"
     echo "  workspace stop tract"
+    echo "  workspace procs tract my-feature restart"
+    echo "  workspace procs tract feat-a feat-b restart"
+    echo "  workspace procs tract restart"
     echo "  workspace delete tract my-feature"
     echo "  workspace list"
     echo "  workspace list tract"
@@ -2704,6 +2847,10 @@ main() {
         stop)
             check_config
             cmd_stop "$@"
+            ;;
+        procs)
+            check_config
+            cmd_procs "$@"
             ;;
         delete)
             check_config

@@ -191,6 +191,18 @@ workspace stop myapp                # Stop all workspaces for project
 
 Gracefully stops overmind and kills the tmux session.
 
+### Restart a workspace's processes
+
+```bash
+workspace procs myapp my-feature restart   # one workspace (or `main`)
+workspace procs myapp restart              # every workspace with running processes
+workspace procs myapp my-feature stop
+workspace procs myapp feat-a feat-b restart # several at once
+workspace procs myapp start                # every workspace with tmux up but processes stopped
+```
+
+Controls only the `Procfile.workspace` processes (web, vite, workers); the tmux session and your editor stay put. `start` sends `overmind start` to the session's `server` window. `restart` is a full quit + start rather than `overmind restart`, because overmind loads `.env` once at startup and dotenv won't override a variable that's already set — so a process-level restart would keep stale values like an old `DB_NAME`. Named `procs` (for the Procfile) rather than `overmind` so it outlives a change of process manager. The action can go anywhere in the arguments (`procs restart myapp` works too). Without a feature, stop/restart only touch workspaces whose processes are running, and start only touches ones with a tmux session but no processes — fully stopped workspaces are skipped; bring those up with `resume`.
+
 ### Delete a workspace
 
 ```bash
