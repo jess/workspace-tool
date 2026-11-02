@@ -1654,15 +1654,34 @@ procs_one_workspace() {
             echo -e "  ${YELLOW}no tmux session — run: workspace resume $project $session_name${NC}"
             return
         fi
-        # Fresh shell in the server window: a long-lived pane can carry a
-        # stale PATH (e.g. a node version since uninstalled), which a new
-        # login shell recomputes from .nvmrc.
+        # Overmind lives in the server window's FIRST pane (where new/resume
+        # put it). Target that pane by id — `-t session:server` means the
+        # window's *active* pane, which is whatever split you last used,
+        # possibly the very shell running this command.
+        local pane=""
         if tmux list-windows -t "$tmux_session" -F '#W' | grep -qx server; then
-            tmux respawn-pane -k -t "$tmux_session:server" -c "$workspace_dir"
-        else
-            tmux new-window -d -t "$tmux_session" -c "$workspace_dir" -n "server"
+            pane=$(tmux list-panes -t "$tmux_session:server" -F '#{pane_id}' | head -1)
         fi
-        tmux send-keys -t "$tmux_session:server" "overmind start -f Procfile.workspace" C-m
+
+        if [[ -z "$pane" ]]; then
+            pane=$(tmux new-window -d -P -F '#{pane_id}' -t "$tmux_session" -c "$workspace_dir" -n "server")
+        elif [[ "$pane" == "${TMUX_PANE:-}" ]]; then
+            # Run from the overmind pane itself: respawning would kill this
+            # command. The keys are typed into this shell once we exit.
+            :
+        else
+            local pane_cmd
+            pane_cmd=$(tmux display-message -p -t "$pane" '#{pane_current_command}')
+            if [[ ! "$pane_cmd" =~ ^-?(zsh|bash|sh|fish)$ ]]; then
+                echo -e "  ${RED}server pane is busy running '$pane_cmd' — not touching it${NC}"
+                return
+            fi
+            # Fresh shell: a long-lived pane can carry a stale PATH (e.g. a
+            # node version since uninstalled); a new login shell recomputes
+            # it from .nvmrc.
+            tmux respawn-pane -k -t "$pane" -c "$workspace_dir"
+        fi
+        tmux send-keys -t "$pane" "overmind start -f Procfile.workspace" C-m
         echo -e "  ${GREEN}started${NC} (tmux window $tmux_session:server)"
     fi
 }

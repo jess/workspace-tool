@@ -47,13 +47,34 @@ _workspace() {
                     return
                     ;;
                 procs)
-                    # workspace procs <project> [feature] <action>
-                    local actions=('start:Start the processes' 'stop:Stop the processes' 'restart:Stop then start (re-reads .env)')
-                    if [[ $CURRENT -eq 4 ]]; then
+                    # workspace procs <project> [feature...] <action>
+                    # After the project: offer the actions plus any feature
+                    # not already typed, until an action has been given.
+                    if (( CURRENT > 3 )); then   # CURRENT 3 = project, handled below
+                        local w
+                        for w in "${(@)words[4,CURRENT-1]}"; do
+                            [[ "$w" == (start|stop|restart) ]] && return
+                        done
+                        local actions=('start:Start the processes' 'stop:Stop the processes' 'restart:Stop then start (re-reads .env)')
                         _describe 'action' actions
-                        command="stop"   # also offer features below
-                    elif [[ $CURRENT -eq 5 ]]; then
-                        _describe 'action' actions
+
+                        local project="${words[3]}" project_path
+                        project_path=$(awk -v proj="$project" '
+                            /^  [a-zA-Z_-]+:$/ { current = $1; gsub(/:$/, "", current) }
+                            current == proj && $1 == "path:" {
+                                val = $0; sub(/^[^:]+:[ \t]*/, "", val); sub(/[ \t]*#.*$/, "", val); print val; exit
+                            }
+                        ' "$config_file" 2>/dev/null)
+                        project_path="${project_path/#\~/$HOME}"
+                        [[ -z "$project_path" ]] && return
+                        local features
+                        features=($(git -C "$project_path" worktree list 2>/dev/null \
+                            | grep -v "^${project_path} " \
+                            | awk '{print $1}' \
+                            | while read -r p; do basename "$p"; done))
+                        [[ -f "$project_path/Procfile.workspace" ]] && features+=("main")
+                        features=(${features:|words})   # drop ones already typed
+                        _describe 'feature' features
                         return
                     fi
                     ;;
