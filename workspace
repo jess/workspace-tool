@@ -2161,9 +2161,10 @@ agent_status_token() {
 
     tmux has-session -t "$tmux_session" 2>/dev/null || { echo "~"; return; }
 
-    case "$(tmux show-options -t "$tmux_session" -v @agent_status 2>/dev/null)" in
-        ●) echo "working" ;;
-        ▲) echo "needs-you" ;;
+    case "$(tmux show-options -t "$tmux_session" -v @agent_rollup 2>/dev/null)" in
+        ◐) echo "working" ;;
+        ●) echo "unread" ;;
+        ▲) echo "blocked" ;;
         ◇) echo "waiting" ;;
         ○) echo "idle" ;;
         *) echo "~" ;;
@@ -2404,10 +2405,11 @@ cmd_list() {
     # Expand the Status token (always the last column) into a glyph + label.
     # Anchored to end-of-line so it can never collide with a branch/feature name.
     body=$(echo "$body" \
-        | sed -E 's/needs-you[[:space:]]*$/▲ needs you/' \
-        | sed -E 's/working[[:space:]]*$/● working/' \
+        | sed -E 's/blocked[[:space:]]*$/▲ blocked/' \
+        | sed -E 's/unread[[:space:]]*$/● unread/' \
+        | sed -E 's/working[[:space:]]*$/◐ working/' \
         | sed -E 's/waiting[[:space:]]*$/◇ waiting/' \
-        | sed -E 's/idle[[:space:]]*$/○ idle/')
+        | sed -E 's/idle[[:space:]]*$/○ read/')
     table=$(printf "%s\n%s\n%s" "$header_line" "$separator" "$body")
     echo "$table" | gum style \
         --border rounded \
@@ -2685,7 +2687,7 @@ cmd_resume_all() {
 # Main
 # ============================================================================
 
-# The tmux choose-tree line format that surfaces @agent_status in the session
+# The tmux choose-tree line format that surfaces @agent_rollup in the session
 # chooser (prefix + s).
 #
 # choose-tree builds each line as "(key) + <session_name>: " and only THEN
@@ -2698,7 +2700,15 @@ cmd_resume_all() {
 #
 # The nested conditional keeps the spacing right in all four combinations:
 # "▲ (attached)", "▲", "(attached)", "".
-readonly TMUX_CHOOSER_FORMAT='#{?#{@agent_status},#{@agent_status}#{?session_attached, ,},}#{?session_attached,(attached),}'
+readonly TMUX_CHOOSER_FORMAT='#{?#{@agent_rollup},#{E:@agent_session_icon}#{?session_attached, ,},}#{?session_attached,(attached),}'
+
+# What each stored @agent_status glyph LOOKS like. The hooks store a plain glyph
+# (so rollups and `workspace list` can match on it); colour is applied here, in
+# tmux, from the basic named ANSI colours so it follows the terminal's palette.
+# Blocked is stored as ▲ but drawn as a red ● — a distinct stored token keeps it
+# from being confused with unread. Read (○) is colour245, not brightblack: on
+# Solarized brightblack is the background colour and would vanish.
+readonly TMUX_AGENT_ICON='#{?#{==:#{@agent_status},◐},#[fg=green]◐#[default],#{?#{==:#{@agent_status},●},#[fg=blue]●#[default],#{?#{==:#{@agent_status},▲},#[fg=red]●#[default],#{?#{==:#{@agent_status},◇},#[fg=yellow]◇#[default],#{?#{@agent_status},#[fg=colour245]○#[default],}}}}}'
 
 # Install Claude Code hooks into ~/.claude/settings.json so that every claude
 # session records its current state in its tmux session's @agent_status option.
@@ -2730,45 +2740,58 @@ cmd_install_hooks() {
     # moved last wins, so a session going ○ idle silently erases another
     # window's ▲. The glyph that means "go look at this" is the one most
     # likely to be clobbered, because ○ and ● fire constantly.
+    # The session rollup lives in its OWN option (@agent_rollup), never in
+    # @agent_status. tmux user options inherit window -> session, so a rollup
+    # written to @agent_status shows up on every window that has no value of
+    # its own (a server/overmind window with no claude in it), and the roll
+    # then reads that inherited value back as if the window had reported it —
+    # the session sticks on its worst-ever glyph. Seen as a blue/red ● on the
+    # "server" tab of a workspace. Keep the two names separate.
     local guard='[ -n "$TMUX_PANE" ] || exit 0'
 
-    # ...then roll the session up to the most urgent glyph among its windows,
-    # so `workspace list` and the chooser keep answering the question they are
-    # actually asked: does anything in here need me? Priority is
-    # ▲ needs you > ◇ waiting > ● working > ○ idle. list-windows resolves a
-    # pane id to its session, and costs ~6ms, so this stays inline rather than
-    # shelling out to a helper on every PostToolUse.
-    local roll='a=$(tmux list-windows -t "$TMUX_PANE" -F "#{@agent_status}" 2>/dev/null | tr -d "\n"); s=; for p in ▲ ◇ ● ○; do case "$a" in *"$p"*) s="$p"; break ;; esac; done; tmux set-option -t "$TMUX_PANE" @agent_status "$s" 2>/dev/null'
+    # ...then roll the session up to the most attention-worthy glyph among its
+    # windows, so `workspace list` and the chooser keep answering the question
+    # they are actually asked: does anything in here need me? Priority is
+    # ▲ blocked > ● unread > ◐ working > ◇ waiting > ○ read. list-windows
+    # resolves a pane id to its session, and costs ~6ms, so this stays inline
+    # rather than shelling out to a helper on every PostToolUse.
+    local roll='a=$(tmux list-windows -t "$TMUX_PANE" -F "#{@agent_status}" 2>/dev/null | tr -d "\n"); s=; for p in ▲ ● ◐ ◇ ○; do case "$a" in *"$p"*) s="$p"; break ;; esac; done; tmux set-option -t "$TMUX_PANE" @agent_rollup "$s" 2>/dev/null'
 
     local pre="$guard"'; tmux set-option -w -t "$TMUX_PANE" @agent_status "'
     local suf='" 2>/dev/null; '"$roll"' # workspace-tool-agent-state'
 
     # Stop is the exception to the pre/suf shape, so it gets spelled out in
-    # full. A turn also "ends" while claude sits waiting on background work (a
-    # detached shell job, a subagent, a workflow) — that is paused, not done,
-    # and painting ▲ there says "needs you" when nothing does. Claude Code
-    # hands the Stop hook a background_tasks[] array on stdin for exactly this
-    # distinction; non-empty means in flight. It is optional in the schema, so
-    # a missing key has to read as empty. If jq isn't on the session's PATH the
-    # && never fires and the glyph falls back to ▲ — the old behaviour.
-    local stop="$guard"'; g=▲; jq -e "(.background_tasks // []) | length > 0" >/dev/null 2>&1 && g=◇; tmux set-option -w -t "$TMUX_PANE" @agent_status "$g" 2>/dev/null; '"$roll"' # workspace-tool-agent-state'
+    # full. Three outcomes:
+    #  - ◇ waiting: a turn also "ends" while claude sits on background work (a
+    #    detached shell job, a subagent, a workflow). That is paused, not done.
+    #    Claude Code hands the Stop hook a background_tasks[] array on stdin for
+    #    exactly this; non-empty means in flight. It is optional in the schema,
+    #    so a missing key reads as empty. If jq isn't on the session's PATH the
+    #    && never fires and we fall through to the cases below.
+    #  - ○ read: finished while you are looking at it (this pane is the active
+    #    pane of the active window AND a client on the session has terminal
+    #    focus). Nothing to catch up on, so it never goes unread.
+    #  - ● unread: finished while you were elsewhere. tmux flips it to ○ when
+    #    you next land on the window (see tmux-agent-read, wired in ~/.tmux.conf).
+    local stop="$guard"'; g=●; jq -e "(.background_tasks // []) | length > 0" >/dev/null 2>&1 && g=◇; if [ "$g" = ● ] && [ "$(tmux display -p -t "$TMUX_PANE" "#{pane_active}#{window_active}" 2>/dev/null)" = 11 ] && tmux list-clients -t "$TMUX_PANE" -F "#{client_flags}" 2>/dev/null | grep -q focused; then g=○; fi; tmux set-option -w -t "$TMUX_PANE" @agent_status "$g" 2>/dev/null; '"$roll"' # workspace-tool-agent-state'
 
     local tmp
     tmp=$(mktemp)
     if jq \
-        --arg working "${pre}●${suf}" \
+        --arg working "${pre}◐${suf}" \
         --arg needs   "${pre}▲${suf}" \
         --arg idle    "${pre}○${suf}" \
         --arg clear   "${pre}${suf}" \
         --arg stop    "$stop" \
         '
         def group(cmd): { hooks: [ { type: "command", command: cmd } ] };
+        def group(m; cmd): { matcher: m, hooks: [ { type: "command", command: cmd } ] };
         def mine: ([.hooks[]?.command // ""] | any(test("workspace-tool-agent-state")));
         .hooks //= {}
         | .hooks |= with_entries(.value |= map(select(mine | not)))
         | .hooks.UserPromptSubmit = ((.hooks.UserPromptSubmit // []) + [group($working)])
         | .hooks.PostToolUse      = ((.hooks.PostToolUse      // []) + [group($working)])
-        | .hooks.Notification     = ((.hooks.Notification     // []) + [group($needs)])
+        | .hooks.Notification     = ((.hooks.Notification     // []) + [group("permission_prompt|elicitation_dialog"; $needs)])
         | .hooks.Stop             = ((.hooks.Stop             // []) + [group($stop)])
         | .hooks.SessionStart     = ((.hooks.SessionStart     // []) + [group($idle)])
         | .hooks.SessionEnd       = ((.hooks.SessionEnd       // []) + [group($clear)])
@@ -2782,22 +2805,25 @@ cmd_install_hooks() {
 
     echo -e "${GREEN}Installed agent-status hooks in $settings${NC}"
     echo ""
-    echo "  ● working    a prompt is being worked on"
-    echo "  ▲ needs you  waiting on permission, or the turn just finished"
-    echo "  ◇ waiting    paused on background work (CI, deploy, subagent)"
-    echo "  ○ idle       session started, nothing in flight"
+    echo "  ◐ working    a prompt is being worked on            (green)"
+    echo "  ● unread     finished while you were elsewhere      (blue)"
+    echo "  ○ read       finished and you have seen it          (grey)"
+    echo "  ● blocked    waiting on a permission prompt         (red)"
+    echo "  ◇ waiting    paused on background work (CI, deploy) (yellow)"
     echo ""
-    echo "Status now shows in 'workspace list'. To also show it in the tmux"
-    echo "session chooser (prefix + s), add this to your ~/.tmux.conf:"
+    echo "Colours and the unread->read flip live in tmux. Add to ~/.tmux.conf:"
     echo ""
-    echo -e "  ${BLUE}bind s choose-tree -Zs -F \"$TMUX_CHOOSER_FORMAT\"${NC}"
+    echo "  set -g focus-events on"
+    echo -e "  ${BLUE}set -g @agent_icon '$TMUX_AGENT_ICON'${NC}"
+    echo -e "  ${BLUE}set -g @agent_session_icon '${TMUX_AGENT_ICON//@agent_status/@agent_rollup}'${NC}"
+    echo -e "  ${BLUE}bind s choose-tree -Zs -O time -F \"$TMUX_CHOOSER_FORMAT\"${NC}"
+    echo -e "  ${BLUE}set -g window-status-format '#I #{?#{@agent_status},#{E:@agent_icon} ,}#W'${NC}"
+    echo "  set-hook -g after-select-window   'run-shell -b \"~/bin/tmux-agent-read #{window_id}\"'"
+    echo "  (same hook for session-window-changed, client-session-changed, client-focus-in)"
     echo ""
-    echo "Each claude reports on its own window, and the session shows the most"
-    echo "urgent glyph among them — so a session running several claudes says"
-    echo "'needs you' whenever any one of them does. To see them individually,"
-    echo "put the glyph in your window list too:"
-    echo ""
-    echo -e "  ${BLUE}set -g window-status-format '#I #{?#{@agent_status},#{@agent_status} ,}#W'${NC}"
+    echo "tmux-agent-read flips a window's unread ● to read ○ once you look at it."
+    echo "Each claude reports on its own window; the session shows the most"
+    echo "attention-worthy glyph among them."
     echo ""
     echo -e "${YELLOW}Only claude sessions started from now on will report status.${NC}"
     echo "Restart claude in any running workspace to pick it up."

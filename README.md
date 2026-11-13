@@ -254,8 +254,8 @@ Each workspace's Claude Code session reports what it's doing, so you can glance 
 **In the tmux session chooser** (`prefix + s`) — usually where you decide what to jump into next:
 
 ```
-(0) + tract-main: ●
-(1) + epub-appraisal: ▲ (attached)
+(0) + tract-main: ◐
+(1) + epub-appraisal: ● (attached)
 (2) + epub-billing: ◇
 (3) + epub-support-plan: ○
 (4) + scratch:
@@ -266,17 +266,18 @@ Each workspace's Claude Code session reports what it's doing, so you can glance 
 ```
 Project  Workspace   Branch     Host                  Tmux     Last active  Status
 -----------------------------------------------------------------------------------
-myapp    main        main       main.myapp.test       running  2m ago       ● working
-myapp    checkout    checkout   checkout.myapp.test   running  8m ago       ▲ needs you
+myapp    main        main       main.myapp.test       running  2m ago       ◐ working
+myapp    checkout    checkout   checkout.myapp.test   running  8m ago       ● unread
 myapp    billing     billing    billing.myapp.test    running  4m ago       ◇ waiting
-myapp    search      search-ui  search.myapp.test     running  1h ago       ○ idle
+myapp    search      search-ui  search.myapp.test     running  1h ago       ○ read
 myapp    invoices    invoices   invoices.myapp.test            Jun 12
 ```
 
-- **● working** — a prompt is being worked on
-- **▲ needs you** — blocked on a permission prompt, or the turn just finished
-- **◇ waiting** — paused on background work (CI, a deploy, a long shell job, a subagent) — it'll wake itself up
-- **○ idle** — session started, nothing in flight
+- **◐ working** (green) — a prompt is being worked on
+- **● unread** (blue) — the turn finished while you were looking elsewhere
+- **○ read** (grey) — finished and you've seen it, or a session just started
+- **● blocked** (red; stored as ▲) — waiting on a permission prompt. Only `permission_prompt` / `elicitation_dialog` notifications count; the idle-reminder notification is ignored, or it would turn every finished session red a minute later
+- **◇ waiting** (yellow) — paused on background work (CI, a deploy, a long shell job, a subagent) — it'll wake itself up
 - *(blank)* — no live session, or no Claude session reporting
 
 #### How it works
@@ -293,7 +294,13 @@ This merges a small set of hooks into `~/.claude/settings.json` — non-destruct
 
 A tmux session can hold several Claude sessions — a control room typically runs one per window. They all share a session, so if each wrote its glyph at session scope, whichever moved last would win: a session going ○ idle would silently erase another window's ▲. The glyph that means *go look at this* is the one most likely to be clobbered, because ○ and ● fire constantly.
 
-So each Claude records on its own window, and the session shows the **most urgent glyph among its windows** — ▲ needs you > ◇ waiting > ● working > ○ idle. A session line therefore answers the question it's actually asked: *does anything in here need me?*
+So each Claude records on its own window, and the session shows the **most attention-worthy glyph among its windows** — ▲ blocked > ● unread > ◐ working > ◇ waiting > ○ read. A session line therefore answers the question it's actually asked: *does anything in here need me?*
+
+#### Unread vs read, and colour
+
+Unread/read isn't something Claude knows — it's whether *you* have looked. The Stop hook decides at the moment a turn ends: if that pane is the active pane of the active window and a client has terminal focus (`focus-events on`), it goes straight to ○ read; otherwise ● unread. A tmux hook then flips ● to ○ when you land on the window (`select-window`, `client-focus-in`, …) via a small helper, `~/bin/tmux-agent-read`. `workspace install-hooks` prints the `~/.tmux.conf` lines for those hooks, plus the `@agent_icon` format that maps stored glyphs to colours.
+
+Colours are the basic named ANSI colours so they follow your terminal palette. The "read" grey is `colour245`, not `brightblack` — on Solarized, brightblack is the background colour and the icon vanishes.
 
 To see them individually as well, put the glyph in your window list:
 
