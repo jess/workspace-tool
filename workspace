@@ -141,6 +141,9 @@ get_project_paths() {
         USES_REDIS=true
     fi
 
+    # Empty unless the project opts in to per-workspace test databases
+    TEST_DB_BASE=$(test_db_base "$project")
+
     if [[ -z "$PROJECT_PATH" ]] || [[ -z "$WORKTREE_DIR" ]]; then
         echo -e "${RED}Error: Project '$project' is missing path or worktree_dir in config${NC}"
         exit 1
@@ -175,7 +178,7 @@ workspace_rails_port() {
 }
 
 # Strip any earlier workspace-specific vars from .env, append the fresh set,
-# and write the .env.test that forces Vite to compile instead of proxying to
+# and set the .env.test port that forces Vite to compile instead of proxying to
 # the dev server.
 write_workspace_env() {
     local workspace_dir="$1"
@@ -201,9 +204,217 @@ EOF
         echo "REDIS_URL=redis://localhost:6379/$redis_db" >> "$workspace_dir/.env"
     fi
 
-    cat > "$workspace_dir/.env.test" << EOF
-VITE_RUBY_PORT=3037
-EOF
+    # Merge into .env.test rather than replacing it: some projects commit one
+    # (capture keeps its fake test token there).
+    local env_test="$workspace_dir/.env.test"
+    if ! grep -qx 'VITE_RUBY_PORT=3037' "$env_test" 2>/dev/null; then
+        remove_env_var "$env_test" VITE_RUBY_PORT
+        append_env_line "$env_test" "VITE_RUBY_PORT=3037"
+    fi
+
+    # The .env was copied from the main checkout, so a TEST_DB_NAME in it isn't
+    # this workspace's. Drop it and pick a fresh one.
+    if [[ -n "$TEST_DB_BASE" && "$workspace_dir" != "$PROJECT_PATH" ]]; then
+        remove_env_var "$workspace_dir/.env" TEST_DB_NAME
+        ensure_workspace_test_db "$workspace_dir"
+    fi
+}
+
+# Remove every KEY=... line from an env file, if the file exists.
+remove_env_var() {
+    local file="$1" key="$2"
+    grep -q "^$key=" "$file" 2>/dev/null || return 0
+    grep -v "^$key=" "$file" > "$file.tmp" || true
+    mv "$file.tmp" "$file"
+}
+
+# Append a line to an env file, first ending an unterminated last line so the
+# two don't run together.
+append_env_line() {
+    local file="$1" line="$2"
+    if [[ -s "$file" && -n "$(tail -c 1 "$file")" ]]; then
+        echo >> "$file"
+    fi
+    echo "$line" >> "$file"
+}
+
+# ============================================================================
+# Per-workspace test databases
+# ============================================================================
+#
+# Opt-in per project with `test_database: <base name>` in ~/.workspaces.yml.
+# Each workspace then gets TEST_DB_NAME=<base>_<worktree dir> in its .env and an
+# empty database of that name; Rails loads the schema on the first test run
+# (maintain_test_schema!). The project's config/database.yml has to read
+# TEST_DB_NAME. The main checkout never gets one: it keeps the bare base name.
+#
+# Parallel test runs add numbered siblings: parallel_tests makes <name>2..N and
+# Rails' own parallelize makes <name>_0..N. So <name> plus digits, with or
+# without an underscore, belongs to <name>, and no two workspaces may have
+# names that differ only by that (foo and foo-2).
+
+# A project's configured base name. Prints nothing if it isn't set or isn't a
+# plain lowercase identifier.
+test_db_base() {
+    local base
+    base=$(get_project_config "$1" "test_database" | tr -d "\"'")
+    [[ -n "$base" ]] || return 0
+    if [[ ! "$base" =~ ^[a-z][a-z0-9_]{0,39}$ || "$base" == *_ ]]; then
+        echo -e "${YELLOW}Warning: ignoring test_database '$base' for $1 (use lowercase letters, digits and underscores, 40 characters at most)${NC}" >&2
+        return 0
+    fi
+    echo "$base"
+}
+
+# Run a Postgres client against the local server, whatever PGHOST or PGSERVICE
+# the calling shell has set for something else. Never prompts for a password.
+local_pg() {
+    local client="$1"
+    shift
+    env -u PGHOST -u PGHOSTADDR -u PGSERVICE -u PGDATABASE PGCONNECT_TIMEOUT=5 "$client" -w "$@"
+}
+
+# TEST_DB_NAME recorded in a workspace's .env (empty if none)
+workspace_test_db() {
+    [[ -f "$1/.env" ]] || return 0
+    grep '^TEST_DB_NAME=' "$1/.env" | tail -1 | cut -d= -f2- | tr -d "\"'" || true
+}
+
+# Is $1 the database $2, or one of its parallel-worker siblings?
+is_test_db_or_worker() {
+    [[ "$1" == "$2" || "$1" =~ ^"$2"_?[0-9]+$ ]]
+}
+
+# Is $1 a name this tool could have given a workspace of base $2? Guards the
+# drop: never the base itself or the main checkout's workers.
+valid_workspace_test_db() {
+    [[ "$1" =~ ^"$2"_[a-z0-9_]+$ && ${#1} -le 63 ]] && ! is_test_db_or_worker "$1" "$2"
+}
+
+# <base>_<dir> as a Postgres name: lowercase, other characters become _. An
+# all-digit directory gets a "w", since <base>_4 is the main checkout's worker 4.
+default_test_db_name() {
+    local base="$1" dir_name="$2" slug
+    slug=$(echo "$dir_name" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9\n' '_' | sed 's/^_*//; s/_*$//')
+    if [[ -z "$slug" || "$slug" =~ ^[0-9]+$ ]]; then
+        slug="w$slug"
+    fi
+    local name="${base}_${slug}"
+    # Postgres cuts names at 63 characters; leave room for a worker suffix
+    if [[ ${#name} -gt 58 ]]; then
+        name=$(hashed_test_db_name "$name" "$dir_name")
+    fi
+    echo "$name"
+}
+
+# Shorten a name and end it with a hash of the directory name. The x keeps the
+# ending from reading as a worker number.
+hashed_test_db_name() {
+    local name="${1:0:50}"
+    echo "${name%_}_x$(printf '%s' "$2" | shasum | cut -c1-6)"
+}
+
+# Test database names of every workspace in every opted-in project, except the
+# one at $1. Workspaces that have none recorded yet count under the name they
+# would get.
+live_test_db_names() {
+    local except="$1" project base proj_path wt_path name
+    for project in $(list_projects); do
+        base=$(test_db_base "$project" 2>/dev/null)
+        [[ -n "$base" ]] || continue
+        proj_path=$(expand_path "$(get_project_config "$project" "path")")
+        while IFS= read -r wt_path; do
+            [[ -n "$wt_path" && "$wt_path" != "$except" ]] || continue
+            [[ "$wt_path" != "$proj_path" ]] || continue
+            name=$(workspace_test_db "$wt_path")
+            echo "${name:-$(default_test_db_name "$base" "$(basename "$wt_path")")}"
+        done <<< "$(git -C "$proj_path" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')"
+    done
+}
+
+# Make sure a feature workspace has TEST_DB_NAME in its .env and that the
+# database exists. Keeps a name that's already recorded. Never fails: if
+# Postgres is down it warns, and the next resume creates the database.
+ensure_workspace_test_db() {
+    local workspace_dir="$1"
+    [[ -n "$TEST_DB_BASE" && "$workspace_dir" != "$PROJECT_PATH" ]] || return 0
+
+    local name
+    name=$(workspace_test_db "$workspace_dir")
+    if [[ -z "$name" ]]; then
+        local dir_name other
+        dir_name=$(basename "$workspace_dir")
+        name=$(default_test_db_name "$TEST_DB_BASE" "$dir_name")
+        while IFS= read -r other; do
+            [[ -n "$other" ]] || continue
+            if is_test_db_or_worker "$name" "$other" || is_test_db_or_worker "$other" "$name"; then
+                name=$(hashed_test_db_name "$name" "$dir_name")
+                break
+            fi
+        done <<< "$(live_test_db_names "$(cd "$workspace_dir" && pwd -P)")"
+        append_env_line "$workspace_dir/.env" "TEST_DB_NAME=$name"
+    elif ! valid_workspace_test_db "$name" "$TEST_DB_BASE"; then
+        echo -e "${YELLOW}Leaving TEST_DB_NAME=$name alone: it isn't a ${TEST_DB_BASE}_<workspace> name.${NC}"
+        return 0
+    fi
+
+    local exists
+    if ! exists=$(local_pg psql -d postgres -Atqc "select 1 from pg_database where datname = '$name'" 2>/dev/null); then
+        echo -e "${YELLOW}Warning: can't reach Postgres, so test database $name wasn't created. 'workspace resume' will create it, or run: createdb $name${NC}"
+        return 0
+    fi
+    [[ -z "$exists" ]] || return 0
+
+    if local_pg createdb "$name"; then
+        echo -e "${YELLOW}Created empty test database: $name${NC}"
+    else
+        echo -e "${YELLOW}Warning: could not create test database $name${NC}"
+    fi
+    return 0
+}
+
+# Drop a deleted workspace's test database and its parallel-worker siblings.
+# Skips anything that also belongs to another live workspace or to a main
+# checkout. Never fails.
+drop_workspace_test_dbs() {
+    local name="$1" workspace_dir="$2"
+    [[ -n "$name" && -n "$TEST_DB_BASE" ]] || return 0
+    if ! valid_workspace_test_db "$name" "$TEST_DB_BASE"; then
+        echo -e "${YELLOW}Not dropping test database $name: it isn't a ${TEST_DB_BASE}_<workspace> name.${NC}"
+        return 0
+    fi
+
+    local databases
+    if ! databases=$(local_pg psql -d postgres -Atqc "select datname from pg_database where datname ~ '^${name}(_?[0-9]+)?\$' order by 1" 2>/dev/null); then
+        echo -e "${YELLOW}Warning: can't reach Postgres; test database $name (and any numbered siblings) was not dropped${NC}"
+        return 0
+    fi
+    [[ -n "$databases" ]] || return 0
+
+    local protected project
+    protected=$(live_test_db_names "$workspace_dir")
+    for project in $(list_projects); do
+        protected="$protected"$'\n'"$(test_db_base "$project" 2>/dev/null)"
+    done
+
+    local db other owner
+    while IFS= read -r db; do
+        owner=""
+        while IFS= read -r other; do
+            if [[ -n "$other" ]] && is_test_db_or_worker "$db" "$other"; then
+                owner="$other"
+                break
+            fi
+        done <<< "$protected"
+        if [[ -n "$owner" ]]; then
+            echo -e "${YELLOW}Keeping test database $db: it belongs to $owner, which is still in use${NC}"
+        elif local_pg dropdb --if-exists --force "$db"; then
+            echo -e "${YELLOW}Dropped test database: $db${NC}"
+        else
+            echo -e "${YELLOW}Warning: could not drop test database $db${NC}"
+        fi
+    done <<< "$databases"
+    return 0
 }
 
 # Feature scratchpad lives under tmp/ so it never overwrites committed docs
@@ -1403,6 +1614,10 @@ EOF
     fi
     local tmux_session="${project}-${session_name}"
 
+    # Backfills workspaces created before the project set test_database. Runs
+    # ahead of the session check so it also works on a running workspace.
+    ensure_workspace_test_db "$workspace_dir"
+
     # Check if tmux session already exists
     if tmux has-session -t "$tmux_session" 2>/dev/null; then
         echo -e "${YELLOW}Tmux session '$tmux_session' already exists${NC}"
@@ -1966,9 +2181,14 @@ cmd_delete() {
         exit 1
     fi
 
+    # Read before the worktree (and its .env) goes away
+    local test_db=""
+    [[ -n "$TEST_DB_BASE" ]] && test_db=$(workspace_test_db "$workspace_dir")
+
     echo -e "${YELLOW}Workspace to delete: $feature${NC}"
     echo -e "  Project:   $project"
     echo -e "  Directory: $workspace_dir"
+    [[ -n "$test_db" ]] && echo -e "  Test DB:   $test_db"
     echo ""
 
     # Rescue untracked files from docs/local before anything is torn down.
@@ -2069,6 +2289,8 @@ cmd_delete() {
     # writes to its old transcript path once it's been moved
     close_other_panes "$tmux_session"
     consolidate_claude_sessions "$workspace_dir" "$PROJECT_PATH"
+
+    drop_workspace_test_dbs "$test_db" "$workspace_dir"
 
     # Drop the worktree's folder-trust entry so ~/.claude.json doesn't
     # accumulate dead paths
@@ -2180,6 +2402,9 @@ cmd_info() {
         redis_db=$(grep '^REDIS_URL=' "$found_workspace/.env" | sed 's|.*redis://[^/]*/||' | tr -d '"' || true)
     fi
 
+    local test_db
+    test_db=$(workspace_test_db "$found_workspace")
+
     # Check tmux session
     local tmux_session="${found_project}-${found_feature}"
     local tmux_status="stopped"
@@ -2205,6 +2430,9 @@ cmd_info() {
     fi
     if [[ -n "$redis_db" ]]; then
         echo -e "  ${BLUE}Redis${NC}    db $redis_db"
+    fi
+    if [[ -n "$test_db" ]]; then
+        echo -e "  ${BLUE}Test DB${NC}  $test_db"
     fi
     echo -e "  ${BLUE}Tmux${NC}     $tmux_session ($tmux_status)"
     echo ""

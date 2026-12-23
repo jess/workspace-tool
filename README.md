@@ -109,6 +109,36 @@ caddy_dir: ~/.workspaces/caddy           # one snippet per workspace
 caddyfile: /opt/homebrew/etc/Caddyfile   # must `import <caddy_dir>/*.caddy`
 ```
 
+### Test databases (optional)
+
+By default every worktree of a project shares one test database, so two test runs at once truncate each other's tables. Set `test_database` to the project's test database name to give each workspace its own:
+
+```yaml
+projects:
+  myapp:
+    path: ~/projects/myapp/main
+    worktree_dir: ~/projects/myapp/workspaces
+    test_database: myapp_test
+```
+
+The project's `config/database.yml` has to read the variable. Without it set (the main checkout, CI) the name stays what it was:
+
+```yaml
+test:
+  database: <%= ENV.fetch("TEST_DB_NAME", "myapp_test") %><%= ENV["TEST_ENV_NUMBER"] %>
+```
+
+What it does:
+
+- `new`, `pull` and `resume` write `TEST_DB_NAME=myapp_test_<workspace>` to the workspace's `.env` and create that database, empty, if it's missing. Rails loads the schema on the first test run (`maintain_test_schema!`). `resume` also does this for a workspace whose session is already running, which is how to backfill older ones; run `bin/spring stop` there afterwards if it uses Spring.
+- `delete` drops the database and its parallel-test siblings: the exact name, or the name plus digits (`myapp_test_foo2`, `myapp_test_foo_2`). It never drops `myapp_test`, the main checkout's own workers, or a database that belongs to another workspace.
+- The main checkout keeps the bare name.
+- If Postgres isn't running, both just print a warning.
+
+The name is the worktree directory in lowercase, with other characters turned into `_`. Three cases differ: an all-digit directory gets a `w` (`404` becomes `myapp_test_w404`), a name over 58 characters is cut and ends in a short hash, and so is one that another workspace's parallel workers could use (`foo-2` next to `foo`).
+
+Commands always go to the local Postgres server, ignoring `PGHOST` and `PGSERVICE`. `parallel_tests` still needs `bin/rails parallel:create` once per workspace; Rails' built-in `parallelize` makes its own.
+
 ### Custom Procfile (optional)
 
 By default, each workspace gets a `Procfile.workspace` with:
@@ -149,7 +179,7 @@ workspace new myapp my-feature
 This will:
 1. Fetch latest from the default branch (`main` or `master`, auto-detected)
 2. Create a git worktree at `~/projects/myapp/my-feature` with a new branch
-3. Copy `.env` (and `config/master.key`, if present) from the main project and add workspace-specific settings (ports, session cookie, Redis DB)
+3. Copy `.env` (and `config/master.key`, if present) from the main project and add workspace-specific settings (ports, session cookie, Redis DB, and a [test database](#test-databases-optional) if the project opts in)
 4. Register `http://my-feature.myapp.test` with Caddy (see [Hostnames](#hostnames))
 5. Create a tmux session `myapp-my-feature` with:
    - `code` window: vim (with `tmp/my-feature.md` open) + shell
@@ -181,7 +211,7 @@ workspace resume --all              # Resume all workspaces across all projects
 workspace resume myapp my-feature --no-procs   # tmux only, don't start the processes
 ```
 
-Re-creates the tmux session and server for an existing worktree (e.g., after a reboot). Reads port configuration from the existing `.env` file and makes sure the workspace's hostname is registered with Caddy.
+Re-creates the tmux session and server for an existing worktree (e.g., after a reboot). Reads port configuration from the existing `.env` file and makes sure the workspace's hostname is registered with Caddy and, if the project opts in, that its [test database](#test-databases-optional) exists.
 
 A crash or hard shutdown can leave `.overmind.sock` behind, and `overmind start` then refuses with "it looks like Overmind is already running". So resume, `procs`, `stop` and `snapshot` treat a socket that nothing answers on (`overmind status` fails) as stale and delete it.
 
@@ -244,8 +274,9 @@ This will:
 3. Kill the tmux session
 4. Confirm, then remove the git worktree
 5. Move any Claude Code sessions to the main project (so they appear in `claude resume`)
-6. Remove the workspace's hostname from Caddy
-7. Confirm, then optionally delete the branch
+6. Drop the workspace's test database and its parallel-test siblings, if the project sets `test_database`
+7. Remove the workspace's hostname from Caddy
+8. Confirm, then optionally delete the branch
 
 Because `docs/local` is gitignored, real files there would be lost with the worktree. The rescue prompt copies only real files (symlinks inside `docs/local` point to shared locations that survive deletion, so they're left alone) and defaults to **abort**, so a stray keypress never deletes anything. The feature scratchpad is excluded — it's throwaway by design and deleted with the worktree without prompting (this also covers older workspaces that kept it in `docs/local`).
 
@@ -449,7 +480,7 @@ Each workspace gets:
 ```
 ~/projects/myapp/my-feature/
 ├── .env                      # Copied from main + workspace settings
-├── .env.test                 # Forces Vite to compile in test env
+├── .env.test                 # VITE_RUBY_PORT added, so Vite compiles in the test env
 ├── config/master.key         # Copied from main if it exists there (gitignored)
 ├── Procfile.workspace        # Copied from project or generated from default
 └── tmp/
@@ -471,6 +502,7 @@ Each workspace automatically gets:
 - `VITE_RUBY_PORT` - unique Vite port (RAILS_PORT + 2)
 - `SESSION_COOKIE_NAME` - unique cookie name (`<project>_cookie_<port>`)
 - `REDIS_URL` - unique Redis DB (`redis://localhost:6379/<N>`)
+- `TEST_DB_NAME` - its own test database, only if the project sets `test_database`
 
 This allows running multiple workspaces simultaneously without conflicts.
 

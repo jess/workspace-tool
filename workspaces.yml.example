@@ -25,3 +25,7 @@ projects:
   #   redis: false                      # Optional: skip Redis DB allocation
   #                                     # (defaults to true; set false for apps
   #                                     # that don't use Redis)
+  #   test_database: another_test       # Optional: give each workspace its own
+  #                                     # test database, another_test_<workspace>
+  #                                     # (config/database.yml must read
+  #                                     # TEST_DB_NAME; see the README)
