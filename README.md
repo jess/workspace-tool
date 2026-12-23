@@ -178,9 +178,37 @@ Like `new`, but checks out an existing remote branch instead of creating one. If
 workspace resume myapp my-feature   # Resume one workspace
 workspace resume myapp              # Resume all workspaces for project
 workspace resume --all              # Resume all workspaces across all projects
+workspace resume myapp my-feature --no-procs   # tmux only, don't start the processes
 ```
 
 Re-creates the tmux session and server for an existing worktree (e.g., after a reboot). Reads port configuration from the existing `.env` file and makes sure the workspace's hostname is registered with Caddy.
+
+A crash or hard shutdown can leave `.overmind.sock` behind, and `overmind start` then refuses with "it looks like Overmind is already running". So resume, `procs`, `stop` and `snapshot` treat a socket that nothing answers on (`overmind status` fails) as stale and delete it.
+
+`--no-procs` (or `--no-proc`; anywhere on the line, and it works with the project-level and `--all` forms too) builds the same tmux session but skips the bundle/yarn setup and `overmind start`, leaving the `server` window as a plain shell. Start the processes later with `workspace procs myapp my-feature start`. The banner and the resume output both show that command.
+
+### Snapshot and restore (restarting the computer)
+
+```bash
+workspace snapshot                  # save what's open, before you restart
+workspace resume --snapshot         # after the restart: reopen exactly that
+workspace resume --snapshot --no-procs   # same, without starting any processes
+workspace resume --snapshot path/to/other.json
+```
+
+`workspace snapshot` writes `~/.workspaces/snapshot.json`, and the previous one goes to `snapshot.prev.json`. The snapshot records every tmux session that's open:
+
+- **Workspace sessions**: project, feature, and whether the processes were running. They come back through `resume`, with `--no-procs` for any whose processes were stopped.
+- **Other sessions** (a control-room session, ad-hoc ones): their windows and panes, recreated as shells in the same directories.
+- **Claude Code**: the session id of every pane running `claude`. Restore types `claude --resume <id>` there, in the directory it started in, keeping `--permission-mode` if it was set. A pane running Claude without a session id (e.g. `claude agents`) gets its command line replayed. In a workspace, the first Claude in the `code` window goes into the right-hand shell pane, and any others get a new split.
+
+This is different from `resume --all`, which brings back every worktree on disk (parked ones too) and starts every server. The snapshot brings back only what was actually open.
+
+Sessions that are already running are skipped, and so are worktrees deleted since the snapshot.
+
+**Crash cover.** You don't have to remember to take a snapshot. `new`, `pull`, `resume`, `stop`, `procs` and `delete` refresh it in the background when they finish. So does every Claude start, via the SessionStart hook from `install-hooks`. Automatic snapshots never overwrite one taken under an earlier tmux server. After a restart or a crash, the old snapshot stays put until you run `resume --snapshot`, or a manual `workspace snapshot` to start over. Without that rule, opening the first new session would wipe the record of everything else.
+
+Claude session ids come from `~/.claude/sessions/<pid>.json`, which Claude Code keeps for each running process. That file is internal to Claude Code, so the SessionStart hook also stores the id on the tmux pane (`@claude_session`), and the snapshot falls back to that. Requires `jq`.
 
 ### Stop a workspace
 

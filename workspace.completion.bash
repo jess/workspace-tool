@@ -2,7 +2,7 @@ _workspace_completions() {
     local cur prev words cword
     _init_completion || return
 
-    local commands="new pull resume stop procs delete info list ports caddy-sync install-hooks"
+    local commands="new pull resume stop snapshot procs delete info list ports caddy-sync install-hooks"
     local config_file="$HOME/.workspaces.yml"
 
     # Complete subcommand
@@ -18,7 +18,7 @@ _workspace_completions() {
         local projects
         projects=$(awk '/^  [a-zA-Z_-]+:$/ { proj = $1; gsub(/:$/, "", proj); print proj }' "$config_file" 2>/dev/null)
         if [[ "$command" == "resume" ]]; then
-            COMPREPLY=($(compgen -W "--all $projects" -- "$cur"))
+            COMPREPLY=($(compgen -W "--all --snapshot --no-procs $projects" -- "$cur"))
         elif [[ "$command" == "list" ]]; then
             COMPREPLY=($(compgen -W "--pr --running --recent $projects" -- "$cur"))
         elif [[ "$command" == "ports" || "$command" == "redis" ]]; then
@@ -26,6 +26,12 @@ _workspace_completions() {
         else
             COMPREPLY=($(compgen -W "$projects" -- "$cur"))
         fi
+        return
+    fi
+
+    # Complete --no-procs for resume at any later position
+    if [[ "$command" == "resume" && "$cur" == --* ]]; then
+        COMPREPLY=($(compgen -W "--no-procs --no-proc" -- "$cur"))
         return
     fi
 

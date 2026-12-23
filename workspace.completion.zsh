@@ -7,6 +7,7 @@ _workspace() {
         'pull:Pull a remote branch into a new workspace'
         'resume:Resume workspace(s) (--all for everything)'
         'stop:Stop workspace(s) without deleting'
+        'snapshot:Save the open sessions (and their Claude sessions) before a restart'
         'procs:Start/stop/restart the Procfile processes (tmux stays up)'
         'delete:Delete a workspace'
         'info:Show info about the current workspace'
@@ -33,8 +34,14 @@ _workspace() {
                     if [[ $CURRENT -eq 3 ]]; then
                         local projects
                         projects=($(awk '/^  [a-zA-Z_-]+:$/ { proj = $1; gsub(/:$/, "", proj); print proj }' "$config_file" 2>/dev/null))
-                        local options=("--all:Resume all workspaces" "${(@)projects}")
+                        local options=("--all:Resume all workspaces" "--snapshot:Reopen what 'workspace snapshot' saved" "--no-procs:Don't start the Procfile processes" "${(@)projects}")
                         _describe 'project or flag' options
+                        return
+                    fi
+                    # After the feature: --no-procs
+                    if [[ $CURRENT -ge 5 ]]; then
+                        local flags=('--no-procs:Build the tmux session but do not start the processes')
+                        _describe 'flag' flags
                         return
                     fi
                     ;;

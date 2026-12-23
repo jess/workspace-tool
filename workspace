@@ -19,6 +19,16 @@ CONFIG_FILE="$HOME/.workspaces.yml"
 DEFAULT_CADDY_DIR="$HOME/.workspaces/caddy"
 DEFAULT_CADDYFILE="/opt/homebrew/etc/Caddyfile"
 
+# `workspace snapshot` records which workspace (and other) tmux sessions are
+# open, and the Claude session in each pane, so `resume --snapshot` can bring
+# them back after a restart.
+SNAPSHOT_FILE="$HOME/.workspaces/snapshot.json"
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+
+# Set by `resume --no-procs`: build the tmux session but don't run the setup
+# script or start overmind.
+RESUME_NO_PROCS=false
+
 # ============================================================================
 # Config parsing functions
 # ============================================================================
@@ -1145,22 +1155,50 @@ EOF
 # ============================================================================
 
 cmd_resume() {
-    if [[ "$1" == "--all" ]]; then
+    # Flags can go anywhere: `resume tract feat --no-procs` and
+    # `resume --no-procs tract feat` both work. --no-procs is a global so the
+    # project-level and --all loops, which call back into cmd_resume, keep it.
+    local positional=() all=false snapshot=false snapshot_file=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --no-procs|--no-proc) RESUME_NO_PROCS=true ;;
+            --all) all=true ;;
+            --snapshot)
+                snapshot=true
+                if [[ -n "${2:-}" && "$2" != --* ]]; then
+                    snapshot_file="$2"
+                    shift
+                fi
+                ;;
+            *) positional+=("$1") ;;
+        esac
+        shift
+    done
+
+    if [[ "$snapshot" == true ]]; then
+        cmd_resume_snapshot "$snapshot_file"
+        return
+    fi
+
+    if [[ "$all" == true ]]; then
         cmd_resume_all
         return
     fi
 
-    local project="$1"
-    local feature="${2:-}"
+    local project="${positional[0]:-}"
+    local feature="${positional[1]:-}"
 
     if [[ -z "$project" ]]; then
-        echo "Usage: workspace resume <project> [feature]"
-        echo "       workspace resume --all"
+        echo "Usage: workspace resume <project> [feature] [--no-procs]"
+        echo "       workspace resume --all [--no-procs]"
+        echo "       workspace resume --snapshot [file]"
         echo ""
         echo "Examples:"
-        echo "  workspace resume tract my-feature   # resume one workspace"
-        echo "  workspace resume tract              # resume all tract workspaces"
-        echo "  workspace resume --all              # resume all workspaces"
+        echo "  workspace resume tract my-feature             # resume one workspace"
+        echo "  workspace resume tract my-feature --no-procs  # tmux only, don't start the processes"
+        echo "  workspace resume tract                        # resume all tract workspaces"
+        echo "  workspace resume --all                        # resume all workspaces"
+        echo "  workspace resume --snapshot                   # bring back what 'workspace snapshot' saved"
         exit 1
     fi
 
@@ -1443,16 +1481,28 @@ EOF
     # Split first window vertically: vim on left, shell on right
     tmux split-window -h -t "$tmux_session:code" -c "$workspace_dir"
 
-    # Display banner in shell pane
+    # Display banner in shell pane. With --no-procs the server line says how
+    # to start the processes later.
+    local banner_server="${server_url:-"(unknown)"}"
+    local procs_start_cmd="workspace procs $project $session_name start"
+    if [[ "$RESUME_NO_PROCS" == true ]]; then
+        banner_server="$banner_server (stopped: $procs_start_cmd)"
+    fi
     if is_main_workspace "$feature"; then
-        show_banner "$tmux_session:code.1" "$workspace_dir" "$project" "Branch:  main" "${server_url:-"(unknown)"}" "$host_url"
+        show_banner "$tmux_session:code.1" "$workspace_dir" "$project" "Branch:  main" "$banner_server" "$host_url"
     else
-        show_banner "$tmux_session:code.1" "$workspace_dir" "$project" "Feature: $feature" "${server_url:-"(unknown)"}" "$host_url"
+        show_banner "$tmux_session:code.1" "$workspace_dir" "$project" "Feature: $feature" "$banner_server" "$host_url"
     fi
 
     # Create second window for server
     tmux new-window -t "$tmux_session" -c "$workspace_dir" -n "server"
 
+    # --no-procs: leave the server window as a plain shell. `workspace procs
+    # start` targets its first pane, same as below.
+    if [[ "$RESUME_NO_PROCS" != true ]]; then
+    # Clear a socket left by a crash so overmind starts (it removes the
+    # file only if nothing answers on it).
+    overmind_running "$workspace_dir" || true
     # Create a setup script that runs in the server window
     cat > "$workspace_dir/.workspace-setup.sh" << 'SETUP_SCRIPT'
 #!/usr/bin/env bash
@@ -1496,6 +1546,7 @@ EOF
     # Run setup then start overmind. The setup script self-deletes, so on
     # subsequent up-arrow replays the test -x silently skips it.
     tmux send-keys -t "$tmux_session:server" "test -x ./.workspace-setup.sh && ./.workspace-setup.sh; overmind start -f Procfile.workspace" C-m
+    fi
 
     # Go back to first window, focus on vim pane
     tmux select-window -t "$tmux_session:code"
@@ -1505,6 +1556,9 @@ EOF
     echo -e "${GREEN}Workspace resumed!${NC}"
     echo ""
     echo -e "  Tmux session: ${YELLOW}$tmux_session${NC}"
+    if [[ "$RESUME_NO_PROCS" == true ]]; then
+        echo -e "  Processes:    ${YELLOW}not started${NC} (start them with: $procs_start_cmd)"
+    fi
     if [[ -n "$server_url" ]]; then
         echo -e "  Server URL:   ${YELLOW}$server_url${NC}"
     fi
@@ -1525,9 +1579,21 @@ EOF
 
 # Quit overmind in a workspace dir and wait for it to release its socket.
 # Returns 1 if it wasn't running.
+# Is overmind actually running in this workspace? A crash or hard shutdown
+# leaves .overmind.sock behind, and `overmind start` then refuses with "it
+# looks like Overmind is already running". So a socket nobody answers on is
+# stale: remove it and report not running.
+overmind_running() {
+    local sock="$1/.overmind.sock"
+    [[ -S "$sock" ]] || return 1
+    overmind status -s "$sock" >/dev/null 2>&1 && return 0
+    rm -f "$sock"
+    return 1
+}
+
 quit_overmind() {
     local workspace_dir="$1"
-    [[ -S "$workspace_dir/.overmind.sock" ]] || return 1
+    overmind_running "$workspace_dir" || return 1
     echo -e "${YELLOW}Stopping overmind in $workspace_dir...${NC}"
     (cd "$workspace_dir" && overmind quit 2>/dev/null) || true
     local tries=0
@@ -1646,7 +1712,7 @@ procs_one_workspace() {
     fi
 
     if [[ "$action" == "start" || "$action" == "restart" ]]; then
-        if [[ -S "$workspace_dir/.overmind.sock" ]]; then
+        if overmind_running "$workspace_dir"; then
             echo -e "  ${BLUE}already running${NC}"
             return
         fi
@@ -1760,9 +1826,9 @@ cmd_procs() {
         [[ "$dir" == "$PROJECT_PATH" ]] && name="main"
         if [[ "$action" == "start" ]]; then
             tmux has-session -t "${project}-${name}" 2>/dev/null || continue
-            [[ -S "$dir/.overmind.sock" ]] && continue
+            overmind_running "$dir" && continue
         else
-            [[ -S "$dir/.overmind.sock" ]] || continue
+            overmind_running "$dir" || continue
         fi
         procs_one_workspace "$action" "$project" "$dir" "$name"
         acted=$((acted + 1))
@@ -2684,6 +2750,396 @@ cmd_resume_all() {
 }
 
 # ============================================================================
+# Subcommand: snapshot — save the open tmux sessions so `resume --snapshot`
+# can bring them back after a restart
+# ============================================================================
+#
+# What gets saved, per tmux session:
+#   - workspace sessions: project, feature, dir, and whether its processes
+#     were running (restored through cmd_resume, with --no-procs if not)
+#   - any other session (the control room, ad-hoc ones): its windows and
+#     panes with their directories, rebuilt as plain shells
+#   - for every pane running Claude Code: the session id, so restore can type
+#     `claude --resume <id>` there
+#
+# The Claude session id comes from ~/.claude/sessions/<pid>.json, which
+# Claude Code keeps for each running process. That file is internal to Claude
+# Code, so the SessionStart hook (install-hooks) also stores the id on the
+# pane as @claude_session, and that is the fallback.
+
+# Print "pid<TAB>args" for every claude process at or under a pane's pid.
+# $1 = root pid; stdin = `ps -axo pid=,ppid=,args=`.
+claude_pids_under() {
+    awk -v root="$1" '
+        {
+            pid = $1; ppid = $2
+            $1 = ""; $2 = ""; sub(/^  /, "")
+            args[pid] = $0
+            kids[ppid] = kids[ppid] " " pid
+        }
+        END {
+            n = 1; queue[1] = root
+            for (i = 1; i <= n && i < 200; i++) {
+                p = queue[i]
+                split(args[p], words, " ")
+                bin = words[1]; sub(/.*\//, "", bin)
+                if (bin == "claude" && words[2] != "daemon") print p "\t" args[p]
+                m = split(kids[p], c, " ")
+                for (j = 1; j <= m; j++) queue[++n] = c[j]
+            }
+        }'
+}
+
+tmux_server_start() {
+    tmux list-sessions -F '#{start_time}' 2>/dev/null | head -1
+}
+
+# Lines of "tmux_session|project|feature|dir" for every workspace on disk,
+# main included when initialised.
+workspace_session_map() {
+    local project path
+    for project in $(list_projects); do
+        get_project_paths "$project"
+        if [[ -f "$PROJECT_PATH/Procfile.workspace" ]]; then
+            echo "${project}-main|$project|main|$PROJECT_PATH"
+        fi
+        while IFS= read -r path; do
+            [[ -z "$path" ]] && continue
+            echo "${project}-$(basename "$path")|$project|$(basename "$path")|$path"
+        done < <(git -C "$PROJECT_PATH" worktree list 2>/dev/null | awk '{print $1}' | grep -vx "$PROJECT_PATH" || true)
+    done
+}
+
+cmd_snapshot() {
+    local auto=false file=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --auto) auto=true ;;
+            *) file="$1" ;;
+        esac
+        shift
+    done
+    file="${file:-$SNAPSHOT_FILE}"
+
+    if ! command -v jq &>/dev/null; then
+        [[ "$auto" == true ]] && return 0
+        echo -e "${RED}jq is required for snapshots.${NC} Install it with: brew install jq"
+        exit 1
+    fi
+
+    local server_start
+    server_start=$(tmux_server_start)
+    if [[ -z "$server_start" ]]; then
+        [[ "$auto" == true ]] && return 0
+        echo -e "${YELLOW}No tmux sessions running — nothing to snapshot.${NC}"
+        [[ -f "$file" ]] && echo "Kept the existing snapshot: $file"
+        return 0
+    fi
+
+    # Automatic snapshots never replace one taken under an earlier tmux
+    # server. After a restart or crash that old snapshot is the only record
+    # of what was open, and the first `workspace new` or Claude start would
+    # otherwise overwrite it with the one or two sessions opened since.
+    # `resume --snapshot` (or a manual `workspace snapshot`) adopts it again.
+    if [[ "$auto" == true && -f "$file" ]]; then
+        local saved_start
+        saved_start=$(jq -r '.tmux_server_start // empty' "$file" 2>/dev/null || true)
+        [[ -n "$saved_start" && "$saved_start" != "$server_start" ]] && return 0
+    fi
+
+    local work
+    work=$(mktemp -d)
+    local ps_table
+    ps_table=$(ps -axo pid=,ppid=,args=)
+
+    # Workspace sessions that are open, with whether their processes run.
+    local line sess project feature dir procs
+    while IFS= read -r line; do
+        IFS='|' read -r sess project feature dir <<< "$line"
+        tmux has-session -t "=$sess" 2>/dev/null || continue
+        procs=false
+        overmind_running "$dir" && procs=true
+        printf '%s\t%s\t%s\t%s\t%s\n' "$sess" "$project" "$feature" "$dir" "$procs"
+    done < <(workspace_session_map) > "$work/workspaces.tsv"
+
+    # Every pane, with its Claude session if one is running there.
+    local widx wname wauto pidx ppid pcwd popt
+    local cpid cargs cid ccwd cmode ccmd sessfile candidate
+    while IFS=$'\t' read -r sess widx wname wauto pidx ppid pcwd popt; do
+        cid=""; ccwd=""; cmode=""; ccmd=""; cargs=""
+        candidate=$(claude_pids_under "$ppid" <<< "$ps_table")
+        if [[ -n "$candidate" ]]; then
+            # Prefer a claude that has a session file (a pane can hold a
+            # claude that spawned another, e.g. a nested shell).
+            while IFS=$'\t' read -r cpid cargs; do
+                sessfile="$HOME/.claude/sessions/$cpid.json"
+                if [[ -f "$sessfile" ]]; then
+                    cid=$(jq -r '.sessionId // empty' "$sessfile" 2>/dev/null || true)
+                    ccwd=$(jq -r '.cwd // empty' "$sessfile" 2>/dev/null || true)
+                    [[ -n "$cid" ]] && break
+                fi
+            done <<< "$candidate"
+            if [[ -z "$cid" ]]; then
+                IFS=$'\t' read -r cpid cargs <<< "$(head -1 <<< "$candidate")"
+                cid="$popt"
+            fi
+            # Carry --permission-mode over; dispatched agents run with auto.
+            if [[ "$cargs" =~ --permission-mode[=\ ]([a-zA-Z]+) ]]; then
+                cmode="${BASH_REMATCH[1]}"
+            fi
+            # No id at all (e.g. `claude agents`): replay the command line.
+            [[ -z "$cid" ]] && ccmd="$cargs"
+            ccwd="${ccwd:-$pcwd}"
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$sess" "$widx" "$wname" "$wauto" "$pidx" "$pcwd" "$cid" "$ccwd" "$cmode" "$ccmd"
+    done < <(tmux list-panes -a -F $'#{session_name}\t#{window_index}\t#{window_name}\t#{automatic-rename}\t#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{@claude_session}') > "$work/panes.tsv"
+
+    local tmp="$work/snapshot.json"
+    jq -n \
+        --rawfile ws "$work/workspaces.tsv" \
+        --rawfile panes "$work/panes.tsv" \
+        --arg taken "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --argjson epoch "$(date +%s)" \
+        --arg start "$server_start" '
+        def rows($s): $s | split("\n") | map(select(length > 0) | split("\t"));
+        (rows($ws) | map({key: .[0], value: {project: .[1], feature: .[2], dir: .[3], procs: (.[4] == "true")}}) | from_entries) as $wsmap
+        | {
+            taken_at: $taken,
+            taken_epoch: $epoch,
+            tmux_server_start: $start,
+            sessions: (
+              rows($panes)
+              | map({session: .[0], window: (.[1] | tonumber), window_name: .[2], auto_name: (.[3] == "1"),
+                     pane: (.[4] | tonumber), cwd: .[5],
+                     claude: (if .[6] != "" or .[9] != "" then
+                                {session_id: .[6], cwd: .[7], permission_mode: .[8], command: .[9]}
+                                | with_entries(select(.value != ""))
+                              else null end)})
+              | group_by(.session)
+              | map(. as $p | $p[0].session as $name
+                  | {name: $name}
+                    + ($wsmap[$name] // {})
+                    + {windows: ($p | group_by(.window) | map({
+                          index: .[0].window, name: .[0].window_name, auto_name: .[0].auto_name,
+                          panes: map({index: .pane, cwd: .cwd} + (if .claude then {claude: .claude} else {} end))}))})
+            )
+          }' > "$tmp"
+
+    local count claude_count
+    count=$(jq '.sessions | length' "$tmp")
+    claude_count=$(jq '[.sessions[].windows[].panes[] | select(.claude)] | length' "$tmp")
+
+    if [[ "$count" -eq 0 ]]; then
+        rm -rf "$work"
+        [[ "$auto" == true ]] && return 0
+        echo -e "${YELLOW}No tmux sessions found — kept the existing snapshot.${NC}"
+        return 0
+    fi
+
+    mkdir -p "$(dirname "$file")"
+    if [[ "$auto" != true && -f "$file" ]]; then
+        cp "$file" "${file%.json}.prev.json"
+    fi
+    mv "$tmp" "$file"
+    rm -rf "$work"
+
+    [[ "$auto" == true ]] && return 0
+
+    echo -e "${GREEN}Snapshot saved:${NC} $file"
+    echo ""
+    jq -r '.sessions[] | "  \(.name)\t\(if .project then (if .procs then "workspace, procs running" else "workspace, procs stopped" end) else "plain session" end)\t\([.windows[].panes[] | select(.claude)] | length) claude"' "$file" | column -t -s $'\t'
+    echo ""
+    echo -e "$count session(s), $claude_count Claude session(s). After restarting: ${YELLOW}workspace resume --snapshot${NC}"
+}
+
+# Run a snapshot in the background after a command that opens or closes
+# sessions. Silent, and never delays the command.
+snapshot_in_background() {
+    command -v jq &>/dev/null || return 0
+    ("$SELF" snapshot --auto </dev/null >/dev/null 2>&1 &)
+}
+
+# Type a command into a pane's shell.
+send_to_pane() {
+    tmux send-keys -t "$1" "$2" C-m
+}
+
+# The shell command that brings a pane's Claude session back.
+claude_restore_command() {
+    local json="$1"
+    local id cwd mode command
+    id=$(jq -r '.session_id // empty' <<< "$json")
+    cwd=$(jq -r '.cwd // empty' <<< "$json")
+    mode=$(jq -r '.permission_mode // empty' <<< "$json")
+    command=$(jq -r '.command // empty' <<< "$json")
+
+    local cmd=""
+    [[ -n "$cwd" ]] && cmd="cd $(printf '%q' "$cwd") && "
+    if [[ -n "$id" ]]; then
+        cmd+="claude"
+        [[ -n "$mode" ]] && cmd+=" --permission-mode $mode"
+        cmd+=" --resume $id"
+    elif [[ -n "$command" ]]; then
+        cmd+="$command"
+    else
+        return 1
+    fi
+    echo "$cmd"
+}
+
+cmd_resume_snapshot() {
+    local file="${1:-$SNAPSHOT_FILE}"
+
+    if ! command -v jq &>/dev/null; then
+        echo -e "${RED}jq is required for snapshots.${NC} Install it with: brew install jq"
+        exit 1
+    fi
+    if [[ ! -f "$file" ]]; then
+        echo -e "${RED}No snapshot at $file${NC}"
+        echo "Take one with: workspace snapshot"
+        exit 1
+    fi
+
+    local epoch when
+    epoch=$(jq -r '.taken_epoch // empty' "$file")
+    when=$(date -r "$epoch" '+%a %b %-d, %-I:%M %p' 2>/dev/null || jq -r '.taken_at' "$file")
+    echo -e "${GREEN}Restoring the snapshot taken $when${NC}"
+    echo -e "  $file"
+    echo ""
+
+    local count i
+    count=$(jq '.sessions | length' "$file")
+    local restored=0 skipped=() claudes=0
+
+    for ((i = 0; i < count; i++)); do
+        local s name project feature dir procs
+        s=$(jq -c ".sessions[$i]" "$file")
+        name=$(jq -r '.name' <<< "$s")
+        project=$(jq -r '.project // empty' <<< "$s")
+        feature=$(jq -r '.feature // empty' <<< "$s")
+        dir=$(jq -r '.dir // empty' <<< "$s")
+        procs=$(jq -r '.procs // false' <<< "$s")
+
+        if tmux has-session -t "=$name" 2>/dev/null; then
+            skipped+=("$name (already running)")
+            continue
+        fi
+
+        echo -e "${CYAN}━━━ $name ━━━${NC}"
+
+        if [[ -n "$project" ]]; then
+            if [[ ! -d "$dir" ]]; then
+                echo -e "  ${YELLOW}worktree is gone ($dir) — skipped${NC}"
+                skipped+=("$name (worktree gone)")
+                echo ""
+                continue
+            fi
+            # Subshell: cmd_resume exits on some paths.
+            local flags=()
+            [[ "$procs" != true ]] && flags+=(--no-procs)
+            if ! ( cmd_resume "$project" "$feature" "${flags[@]}" ); then
+                skipped+=("$name (resume failed)")
+                echo ""
+                continue
+            fi
+        else
+            # Plain session: rebuild the windows and panes as shells.
+            local w wcount first=true
+            wcount=$(jq '.windows | length' <<< "$s")
+            for ((w = 0; w < wcount; w++)); do
+                local win widx wn wauto pcount p pcwd
+                win=$(jq -c ".windows[$w]" <<< "$s")
+                widx=$(jq -r '.index' <<< "$win")
+                wn=$(jq -r '.name' <<< "$win")
+                wauto=$(jq -r '.auto_name' <<< "$win")
+                pcount=$(jq '.panes | length' <<< "$win")
+                pcwd=$(jq -r '.panes[0].cwd' <<< "$win")
+                [[ -d "$pcwd" ]] || pcwd="$HOME"
+                local name_flag=()
+                [[ "$wauto" != true ]] && name_flag=(-n "$wn")
+                if [[ "$first" == true ]]; then
+                    tmux new-session -d -s "$name" -c "$pcwd" "${name_flag[@]}"
+                    # new-session takes base-index; move it if it was elsewhere.
+                    local got
+                    got=$(tmux list-windows -t "=$name" -F '#{window_index}' | head -1)
+                    [[ "$got" != "$widx" ]] && tmux move-window -s "=$name:$got" -t "=$name:$widx"
+                    first=false
+                else
+                    tmux new-window -d -t "=$name:$widx" -c "$pcwd" "${name_flag[@]}"
+                fi
+                for ((p = 1; p < pcount; p++)); do
+                    pcwd=$(jq -r ".panes[$p].cwd" <<< "$win")
+                    [[ -d "$pcwd" ]] || pcwd="$HOME"
+                    tmux split-window -d -h -t "=$name:$widx" -c "$pcwd"
+                done
+                [[ "$pcount" -gt 2 ]] && tmux select-layout -t "=$name:$widx" tiled >/dev/null
+            done
+            echo -e "  ${GREEN}recreated${NC} $wcount window(s)"
+        fi
+
+        # Bring each pane's Claude session back.
+        local free_code_pane=true pane_json
+        while IFS= read -r pane_json; do
+            [[ -z "$pane_json" ]] && continue
+            local widx wname pidx pcwd cmd target=""
+            widx=$(jq -r '.window' <<< "$pane_json")
+            wname=$(jq -r '.window_name' <<< "$pane_json")
+            pidx=$(jq -r '.pane' <<< "$pane_json")
+            pcwd=$(jq -r '.cwd' <<< "$pane_json")
+            [[ -d "$pcwd" ]] || pcwd="${dir:-$HOME}"
+            cmd=$(claude_restore_command "$(jq -c '.claude' <<< "$pane_json")") || continue
+
+            if [[ -n "$project" ]]; then
+                # resume built code (vim | shell) and server. The shell pane
+                # takes the first Claude in the code window; vim is busy, so
+                # anything else gets a new split or window.
+                if [[ "$wname" == "code" && "$free_code_pane" == true ]]; then
+                    target="=$name:code.1"
+                    free_code_pane=false
+                elif [[ "$wname" == code || "$wname" == server ]]; then
+                    target=$(tmux split-window -d -h -P -F '#{pane_id}' -t "=$name:$wname" -c "$pcwd")
+                elif tmux list-windows -t "=$name" -F '#{window_index}' | grep -qx "$widx"; then
+                    target=$(tmux split-window -d -h -P -F '#{pane_id}' -t "=$name:$widx" -c "$pcwd")
+                else
+                    target=$(tmux new-window -d -P -F '#{pane_id}' -t "=$name:$widx" -c "$pcwd")
+                fi
+            else
+                # Plain sessions were rebuilt pane for pane, all shells.
+                target="=$name:$widx.$pidx"
+            fi
+            send_to_pane "$target" "$cmd"
+            echo -e "  ${GREEN}claude${NC} → $wname: ${cmd##* && }"
+            claudes=$((claudes + 1))
+        done < <(jq -c '.windows[] as $w | $w.panes[] | select(.claude) | {window: $w.index, window_name: $w.name, pane: .index, cwd: .cwd, claude: .claude}' <<< "$s")
+
+        restored=$((restored + 1))
+        echo ""
+    done
+
+    if [[ ${#skipped[@]} -gt 0 ]]; then
+        echo -e "${BLUE}Skipped:${NC}"
+        local item
+        for item in "${skipped[@]}"; do
+            echo "  $item"
+        done
+        echo ""
+    fi
+
+    # The snapshot now describes this tmux server again, so automatic
+    # snapshots may update it from here on.
+    local start
+    start=$(tmux_server_start)
+    if [[ -n "$start" ]]; then
+        local tmp
+        tmp=$(mktemp)
+        jq --arg s "$start" '.tmux_server_start = $s' "$file" > "$tmp" && mv "$tmp" "$file"
+    fi
+
+    echo -e "${GREEN}Done! Restored $restored session(s), $claudes Claude session(s).${NC}"
+}
+
+# ============================================================================
 # Main
 # ============================================================================
 
@@ -2775,9 +3231,16 @@ cmd_install_hooks() {
     #    you next land on the window (see tmux-agent-read, wired in ~/.tmux.conf).
     local stop="$guard"'; g=●; jq -e "(.background_tasks // []) | length > 0" >/dev/null 2>&1 && g=◇; if [ "$g" = ● ] && [ "$(tmux display -p -t "$TMUX_PANE" "#{pane_active}#{window_active}" 2>/dev/null)" = 11 ] && tmux list-clients -t "$TMUX_PANE" -F "#{client_flags}" 2>/dev/null | grep -q focused; then g=○; fi; tmux set-option -w -t "$TMUX_PANE" @agent_status "$g" 2>/dev/null; '"$roll"' # workspace-tool-agent-state'
 
+    # SessionStart also records the Claude session id on the pane and
+    # refreshes the snapshot in the background, so `resume --snapshot` can
+    # reopen this exact conversation after a restart. Fires on startup,
+    # resume, /clear and compact, so the pane always holds the current id.
+    local snap='[ -n "$TMUX_PANE" ] || exit 0; id=$(jq -r ".session_id // empty" 2>/dev/null); [ -n "$id" ] && tmux set-option -p -t "$TMUX_PANE" @claude_session "$id" 2>/dev/null; command -v workspace >/dev/null 2>&1 && (workspace snapshot --auto </dev/null >/dev/null 2>&1 &); exit 0 # workspace-tool-snapshot'
+
     local tmp
     tmp=$(mktemp)
     if jq \
+        --arg snap    "$snap" \
         --arg working "${pre}◐${suf}" \
         --arg needs   "${pre}▲${suf}" \
         --arg idle    "${pre}○${suf}" \
@@ -2786,14 +3249,14 @@ cmd_install_hooks() {
         '
         def group(cmd): { hooks: [ { type: "command", command: cmd } ] };
         def group(m; cmd): { matcher: m, hooks: [ { type: "command", command: cmd } ] };
-        def mine: ([.hooks[]?.command // ""] | any(test("workspace-tool-agent-state")));
+        def mine: ([.hooks[]?.command // ""] | any(test("workspace-tool-(agent-state|snapshot)")));
         .hooks //= {}
         | .hooks |= with_entries(.value |= map(select(mine | not)))
         | .hooks.UserPromptSubmit = ((.hooks.UserPromptSubmit // []) + [group($working)])
         | .hooks.PostToolUse      = ((.hooks.PostToolUse      // []) + [group($working)])
         | .hooks.Notification     = ((.hooks.Notification     // []) + [group("permission_prompt|elicitation_dialog"; $needs)])
         | .hooks.Stop             = ((.hooks.Stop             // []) + [group($stop)])
-        | .hooks.SessionStart     = ((.hooks.SessionStart     // []) + [group($idle)])
+        | .hooks.SessionStart     = ((.hooks.SessionStart     // []) + [group($idle), group($snap)])
         | .hooks.SessionEnd       = ((.hooks.SessionEnd       // []) + [group($clear)])
         ' "$settings" > "$tmp" && [[ -s "$tmp" ]]; then
         mv "$tmp" "$settings"
@@ -2822,6 +3285,9 @@ cmd_install_hooks() {
     echo "  (same hook for session-window-changed, client-session-changed, client-focus-in)"
     echo ""
     echo "tmux-agent-read flips a window's unread ● to read ○ once you look at it."
+    echo "SessionStart also saves the Claude session id on its pane and refreshes"
+    echo "the snapshot that 'workspace resume --snapshot' restores."
+    echo ""
     echo "Each claude reports on its own window; the session shows the most"
     echo "attention-worthy glyph among them."
     echo ""
@@ -2838,7 +3304,10 @@ usage() {
     echo "  new <project> main           Initialize the main checkout as a workspace"
     echo "  pull <project> <branch>      Pull a remote branch into a new workspace"
     echo "  resume <project> [feature]   Resume workspace(s) (all for project if no feature given)"
-    echo "  resume --all                 Resume all workspaces (useful after reboot)"
+    echo "  resume --all                 Resume every workspace on disk"
+    echo "  resume ... --no-procs        Build the tmux session but don't start the Procfile processes"
+    echo "  snapshot                     Save the open tmux sessions and their Claude sessions (before a restart)"
+    echo "  resume --snapshot [file]     Reopen what the last snapshot saved, Claude sessions included"
     echo "  stop <project> [feature]     Stop workspace(s) without deleting (all for project if no feature given)"
     echo "  procs <project> [feature...] <start|stop|restart>  Control the Procfile processes only, tmux stays up"
     echo "                               (no feature = the project's workspaces that are up)"
@@ -2856,6 +3325,9 @@ usage() {
     echo "  workspace pull tract remote-branch"
     echo "  workspace resume tract my-feature"
     echo "  workspace resume tract"
+    echo "  workspace resume tract my-feature --no-procs"
+    echo "  workspace snapshot"
+    echo "  workspace resume --snapshot"
     echo "  workspace stop tract my-feature"
     echo "  workspace stop tract"
     echo "  workspace procs tract my-feature restart"
@@ -2871,6 +3343,17 @@ usage() {
 main() {
     local command="$1"
     shift || true
+
+    # Commands that open or close sessions refresh the snapshot on the way
+    # out (an EXIT trap, since some paths `exit` early). Restoring from a
+    # snapshot doesn't: its Claude sessions are still starting, and each one's
+    # SessionStart hook refreshes the snapshot once it is up.
+    case "$command" in
+        new|pull|stop|procs|delete)
+            trap snapshot_in_background EXIT ;;
+        resume)
+            [[ " $* " == *" --snapshot "* ]] || trap snapshot_in_background EXIT ;;
+    esac
 
     case "$command" in
         new)
@@ -2892,6 +3375,10 @@ main() {
         stop)
             check_config
             cmd_stop "$@"
+            ;;
+        snapshot)
+            check_config
+            cmd_snapshot "$@"
             ;;
         procs)
             check_config
